@@ -1,54 +1,44 @@
-name: Build Unsigned IPA
+name: Build Unsigned iOS IPA
 
 on:
-  push:
-    branches: [ main ]
   workflow_dispatch:
 
 jobs:
-  build:
+  build-ios:
     runs-on: macos-latest
 
     steps:
-      - name: Clone 3dsGamepadConnector source
-        run: git clone https://github.com/Maxcimkj/3dsGamepadConnector.git repo
+      - name: Checkout AdorableNTR
+        uses: actions/checkout@v4
+        with:
+          repository: Auth-Xero/cuteNTR-react
 
-      - name: Inspect and Patch Right Stick Code
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: Setup Ruby & Bundler
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.2'
+          bundler-cache: true
+
+      - name: Install JS dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Install CocoaPods
         run: |
-          cd repo
-          # Inject Local Network permission into Info.plist
-          PLIST=$(find . -name "Info.plist" | head -n 1)
-          /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string 'Connects to 3DS InputRedirection over Wi-Fi'" "$PLIST" || true
+          cd ios
+          bundle exec pod install || pod install
 
-          # Safely patch rightThumbstick handling in Swift files with valid syntax
-          python3 -c '
-          import glob, re
-          for path in glob.glob("**/*.swift", recursive=True):
-              with open(path, "r") as f:
-                  content = f.read()
-              
-              if "rightThumbstick" in content:
-                  print(f"--- Found rightThumbstick in {path} ---")
-                  # Replace unsafe direct accesses with safe optional chaining and defaults
-                  content = content.replace("rightThumbstick.xAxis.value", "(rightThumbstick?.xAxis.value ?? 0.0)")
-                  content = content.replace("rightThumbstick.yAxis.value", "(rightThumbstick?.yAxis.value ?? 0.0)")
-                  content = content.replace("rightThumbstick.xAxis", "rightThumbstick?.xAxis")
-                  content = content.replace("rightThumbstick.yAxis", "rightThumbstick?.yAxis")
-                  
-                  with open(path, "w") as f:
-                      f.write(content)
-          '
-
-      - name: Build unsigned app
+      - name: Build Unsigned Archive
         run: |
-          cd repo
-          PROJ_PATH=$(find . -name "*.xcodeproj" | head -n 1)
-          SCHEME_NAME=$(xcodebuild -list -project "$PROJ_PATH" | awk '/Schemes:/{getline; print $1}')
-          echo "Building project: $PROJ_PATH with scheme: $SCHEME_NAME"
-
-          xcodebuild clean build \
-            -project "$PROJ_PATH" \
-            -scheme "$SCHEME_NAME" \
+          cd ios
+          WORKSPACE=$(find . -maxdepth 1 -name "*.xcworkspace" | head -n 1)
+          SCHEME=$(xcodebuild -list -workspace "$WORKSPACE" | awk '/Schemes:/,0' | sed -n '2p' | xargs)
+          xcodebuild -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build \
@@ -56,15 +46,15 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Package into IPA
+      - name: Package Unsigned IPA
         run: |
-          APP_PATH=$(find repo/build/Build/Products/Release-iphoneos -name "*.app" | head -n 1)
           mkdir -p Payload
+          APP_PATH=$(find ios/build/Build/Products/Release-iphoneos -name "*.app" | head -n 1)
           cp -r "$APP_PATH" Payload/
-          zip -r 3dsGamepadConnector.ipa Payload
+          zip -r AdorableNTR-unsigned.ipa Payload
 
-      - name: Upload IPA artifact
+      - name: Upload IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: 3dsGamepadConnector-unsigned-ipa
-          path: 3dsGamepadConnector.ipa
+          name: AdorableNTR-unsigned
+          path: AdorableNTR-unsigned.ipa
