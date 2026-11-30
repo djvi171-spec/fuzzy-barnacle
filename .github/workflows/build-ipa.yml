@@ -1,60 +1,213 @@
-name: Build Unsigned iOS IPA
+name: Build LiveContainer with updated SideStore sign-in
 
 on:
+
   workflow_dispatch:
 
+permissions:
+
+  contents: read
+
 jobs:
-  build-ios:
-    runs-on: macos-latest
+
+  build:
+
+    runs-on: xcode-27
+
+    timeout-minutes: 45
+
+    env:
+
+      scheme: LiveContainer
+
+      archive_path: archive
 
     steps:
-      - name: Checkout AdorableNTR
-        uses: actions/checkout@v4
+
+      - name: Download the LiveContainer source
+
+        uses: actions/checkout@v6
+
         with:
-          repository: Auth-Xero/cuteNTR-react
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+          repository: LiveContainer/LiveContainer
+
+          ref: f7965ef83fe281f008de180c2ac4a90f093451f9
+
+          path: LiveContainer
+
+          submodules: recursive
+
+          persist-credentials: false
+
+      - name: Download the SideStore fork used by LiveContainer
+
+        uses: actions/checkout@v6
+
         with:
-          node-version: '18'
 
-      - name: Setup Ruby & Bundler
-        uses: ruby/setup-ruby@v1
+          repository: LiveContainer/SideStore
+
+          ref: 044bd72ad4eb270c3900bd04dc6f508d0ac474db
+
+          path: SideStore
+
+          submodules: recursive
+
+          persist-credentials: false
+
+      - name: Select Xcode 27.2
+
+        uses: maxim-lobanov/setup-xcode@v1.6.0
+
         with:
-          ruby-version: '3.2'
-          bundler-cache: true
 
-      - name: Install JS dependencies
-        run: npm install --legacy-peer-deps
+          xcode-version: '27.2'
 
-      - name: Install CocoaPods
+      - name: Install packaging tools
+
+        run: brew install ldid wget xcbeautify
+
+      - name: Normalize the OS label used for SideStore sign-in
+
+        working-directory: SideStore
+
         run: |
-          cd ios
-          bundle exec pod install || pod install
 
-      - name: Build Unsigned Archive
+          python3 <<'PYTHON'
+
+          from pathlib import Path
+
+          normalize = '.replacingOccurrences(of: "<macOS;", with: "<Mac OS X;")'
+
+          constants = Path('SideStore/AppConstants.swift')
+
+          config = Path('SideStore/Core/Anisette/AnisetteConfigManager.swift')
+
+          default = 'Constants.Anisette.defaultClientInfo'
+
+          original = 'clientInfo: resolvedClientInfo,'
+
+          changes = [
+
+              (constants, '= ' + default + '\n', '= ' + default + normalize + '\n'),
+
+              (config, original, 'clientInfo: resolvedClientInfo' + normalize + ','),
+
+          ]
+
+          for path, before, after in changes:
+
+              source = path.read_text()
+
+              if source.count(before) != 1:
+
+                  raise SystemExit(f'Unexpected upstream code in {path}')
+
+              path.write_text(source.replace(before, after, 1))
+
+          PYTHON
+
+          git diff --check
+
+          git diff -- SideStore/AppConstants.swift SideStore/Core/Anisette/AnisetteConfigManager.swift
+
+      - name: Build SideStore
+
+        working-directory: SideStore
+
         run: |
-          cd ios
-          WORKSPACE=$(find . -maxdepth 1 -name "*.xcworkspace" | head -n 1)
-          SCHEME=$(xcodebuild -list -workspace "$WORKSPACE" | awk '/Schemes:/,0' | sed -n '2p' | xargs)
-          xcodebuild -workspace "$WORKSPACE" \
-            -scheme "$SCHEME" \
-            -configuration Release \
+
+          python3 scripts/ci/workflow.py build
+
+          unzip -tq SideStore.ipa
+
+      - name: Build LiveContainer
+
+        working-directory: LiveContainer
+
+        run: |
+
+          bash -e .github/prepare_dependencies.sh
+
+          xcodebuild archive \
+
+            -project LiveContainer.xcodeproj \
+
+            -archivePath "$archive_path" \
+
+            -scheme "$scheme" \
+
             -sdk iphoneos \
-            -derivedDataPath build \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO
 
-      - name: Package Unsigned IPA
+            -arch arm64 \
+
+            -configuration Release
+
+      - name: Bundle the locally built SideStore into LiveContainer
+
+        working-directory: LiveContainer
+
         run: |
-          mkdir -p Payload
-          APP_PATH=$(find ios/build/Build/Products/Release-iphoneos -name "*.app" | head -n 1)
-          cp -r "$APP_PATH" Payload/
-          zip -r AdorableNTR-unsigned.ipa Payload
 
-      - name: Upload IPA Artifact
+          python3 <<'PYTHON'
+
+          from pathlib import Path
+
+          script = Path('.github/build_github.sh')
+
+          source = script.read_text()
+
+          download = 'wget https://github.com/LiveContainer/SideStore/releases/download/nightly/SideStore.ipa'
+
+          if source.count(download) != 1:
+
+              raise SystemExit('Unexpected SideStore download step in the upstream packaging script')
+
+          # The upstream script enters its tmp directory before obtaining SideStore.ipa.
+
+          source = source.replace(download, 'cp ../../SideStore/SideStore.ipa ./SideStore.ipa', 1)
+
+          source = source.replace('brew install ldid\n', '', 1)
+
+          # These cleanup operations reference optional intermediates in the upstream script.
+
+          source = source.replace('rm -r .zsign_cache', 'rm -rf .zsign_cache', 1)
+
+          source = source.replace(
+
+              'find payloadlc/Payload -type d -name "_CodeSignature" -exec rm -r {} +',
+
+              'if [ -d payloadlc/Payload ]; then\n'
+
+              '    find payloadlc/Payload -type d -name "_CodeSignature" -exec rm -r {} +\n'
+
+              'fi',
+
+              1,
+
+          )
+
+          script.write_text(source)
+
+          PYTHON
+
+          bash -e .github/build_github.sh
+
+          unzip -tq 'LiveContainer+SideStore.ipa'
+
+          unzip -l 'LiveContainer+SideStore.ipa' \
+
+            'Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/SideStore'
+
+      - name: Upload the combined IPA
+
         uses: actions/upload-artifact@v4
+
         with:
-          name: AdorableNTR-unsigned
-          path: AdorableNTR-unsigned.ipa
+
+          name: LiveContainer-SideStore-sign-in-test
+
+          path: LiveContainer/LiveContainer+SideStore.ipa
+
+          if-no-files-found: error
